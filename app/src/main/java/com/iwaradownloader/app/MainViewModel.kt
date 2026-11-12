@@ -296,24 +296,37 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             Fmt.IMAGE -> "Image"
         }
 
-        // One history entry per post (canonical URL), so any URL form of the same post is recognised.
-        if (history.contains(link.canonical, ident)) {
-            show("Already Downloaded", "This post has already been downloaded with the selected quality/format ($ident).")
-            return
-        }
-
         cancelled = false
         downloading.value = true
         logText.value = ""
-        launchJob { runDownload(link, fmt, ident) }
+        launchJob {
+            // One history entry per post (canonical URL), so any URL form of the same post is recognised.
+            // The history read happens off the main thread; contains() never throws.
+            if (withContext(Dispatchers.IO) { history.contains(link.canonical, ident) }) {
+                show("Already Downloaded", "This post has already been downloaded with the selected quality/format ($ident).")
+                downloading.value = false
+                return@launchJob
+            }
+            runDownload(link, fmt, ident)
+        }
     }
 
     private suspend fun runDownload(link: Utils.IwaraLink, fmt: Fmt, ident: String) {
         val work = File(ctx.cacheDir, "work_${UUID.randomUUID()}").apply { mkdirs() }
         try {
             val count = if (fmt == Fmt.IMAGE) downloadImages(link, work) else downloadMedia(link, fmt, ident, work)
-            history.append(link.canonical, ident)
-            show("Success", "All operations finished successfully! ($count file(s) saved to Downloads/${MediaExporter.FOLDER})")
+            // File I/O belongs off the main thread; append() never throws, it reports success as a Boolean.
+            val logged = withContext(Dispatchers.IO) { history.append(link.canonical, ident) }
+            if (logged) {
+                log("\n--- Logged to history: ${link.canonical}|$ident ---")
+            } else {
+                log("\n--- WARNING: could not write to the history file (${history.label()}). ---")
+            }
+            show(
+                "Success",
+                "All operations finished successfully! ($count file(s) saved to Downloads/${MediaExporter.FOLDER})" +
+                    if (logged) "" else "\n\nNote: this download could not be added to the history file."
+            )
         } catch (e: CancellationException) {
             onCancelled()
             throw e
@@ -399,7 +412,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             Fmt.IMAGE -> Unit
         }
         val finalExt = when (fmt) { Fmt.GIF -> "gif"; Fmt.MP3 -> "mp3"; else -> null }
-        return exportOutputs(work, finalExt, name)
+        val (n, failed) = exportOutputs(work, finalExt, name)
+        // nothing produced, or a file that could not be saved, is a failure: don't record it in the history
+        if (n == 0 || failed > 0) {
+            error("The file could not be saved. This post was NOT added to the history, so you can retry it.")
+        }
+        return n
     }
 
     private suspend fun downloadImages(link: Utils.IwaraLink, work: File): Int {
@@ -408,6 +426,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val post = images.fetch(link.id, credentials)
         log("Found ${post.files.size} image(s)")
         var saved = 0
+        var failedImages = 0
         post.files.forEachIndexed { i, file ->
             currentCoroutineContext().ensureActive()
             // "<uploader> - <title>_<num>.<ext>"
@@ -416,14 +435,23 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val name = Utils.sanitizeFilename(base, 80) + "_${i + 1}"
             val f = File(work, "image.${file.ext}")
             images.download(file.url, f)
-            saved += exportOutputs(work, null, name)
+            val (n, failed) = exportOutputs(work, null, name)
+            saved += n
+            if (n == 0 || failed > 0) failedImages++
+        }
+        if (failedImages > 0) {
+            error(
+                "$failedImages of ${post.files.size} image(s) could not be saved. " +
+                    "This post was NOT added to the history, so you can retry it."
+            )
         }
         return saved
     }
 
     /** Moves finished files from the work dir into Downloads/IwaraDownloader. */
-    private fun exportOutputs(work: File, onlyExt: String? = null, baseName: String? = null): Int {
+    private fun exportOutputs(work: File, onlyExt: String? = null, baseName: String? = null): Pair<Int, Int> {
         var n = 0
+        var failed = 0
         work.listFiles()?.filter { f ->
             f.isFile && listOf("part", "ytdl", "temp").none { f.name.endsWith(".$it") }
         }?.forEach { f ->
@@ -439,10 +467,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 n++
             } else {
                 log("ERROR: could not save $finalName")
+                failed++
             }
             f.delete()
         }
-        return n
+        return n to failed
     }
 
     // ---- yt-dlp update (the Iwara extractor breaks whenever the site changes) ----

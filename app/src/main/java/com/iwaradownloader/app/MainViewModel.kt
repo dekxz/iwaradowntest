@@ -1,6 +1,7 @@
 package com.iwaradownloader.app
 
 import android.app.Application
+import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -303,7 +304,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             // One history entry per post (canonical URL), so any URL form of the same post is recognised.
             // The history read happens off the main thread; contains() never throws.
             if (withContext(Dispatchers.IO) { history.contains(link.canonical, ident) }) {
-                show("Already Downloaded", "This post has already been downloaded with the selected quality/format ($ident).")
+                show("Already Downloaded", "This post is already in your history file (selected quality/format: $ident).")
                 downloading.value = false
                 return@launchJob
             }
@@ -477,15 +478,28 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     // ---- yt-dlp update (the Iwara extractor breaks whenever the site changes) ----
     fun updateYtDlp() {
         if (busy.value) return
-        logText.value = "--- Updating yt-dlp (nightly channel, newest Iwara extractor fixes)... ---"
+        logText.value = ""
+        log("--- Updating yt-dlp (nightly channel)... ---")
         launchJob {
             try {
-                val status = withContext(Dispatchers.IO) {
+                val version = withContext(Dispatchers.IO) {
+                    // The library skips the download when a saved tag matches the latest release, even if
+                    // the file on disk is older. Forget the tag so the file is always fetched again.
+                    ctx.getSharedPreferences("youtubedl-android", Context.MODE_PRIVATE)
+                        .edit().remove("dlpVersion").commit()
                     YoutubeDL.getInstance().updateYoutubeDL(ctx, YoutubeDL.UpdateChannel.NIGHTLY)
+                    // ask yt-dlp itself, which also proves the new file runs
+                    val req = YoutubeDLRequest(emptyList<String>())
+                    req.addOption("--version")
+                    YoutubeDL.getInstance().execute(req).out.trim()
                 }
-                log("Update result: $status")
+                log("yt-dlp version now: $version")
+                show("yt-dlp", "Update finished. Version now: $version")
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 log("ERROR: ${e.message}")
+                show("yt-dlp update failed", "See the log for details.")
             }
         }
     }
